@@ -62,6 +62,9 @@
 	 * @phpstan-import-type MatchedRoute from RouteTypes
 	 */
 	class AnnotationResolver extends AnnotationBase {
+		/** @var string FileCache namespace the compiled routes are stored under; routes:clear-cache flushes it. */
+		public const string ROUTE_CACHE_NAMESPACE = 'routes';
+
 		private bool $matchTrailingSlashes;
 		private bool $debugMode;
 		private string $cacheDirectory;
@@ -290,7 +293,7 @@
 			
 			// Initialize the file-based caching system for storing compiled routes
 			// Uses 'routes' as the cache namespace/directory
-			$fileCache = new FileCache('routes');
+			$fileCache = new FileCache(self::ROUTE_CACHE_NAMESPACE);
 			
 			// Set up route matcher to handle incoming request matching
 			// Uses instance setting for trailing slash behavior
