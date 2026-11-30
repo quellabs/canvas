@@ -27,10 +27,16 @@
 		
 		/**
 		 * FileCache Constructor
-		 * @param string $namespace Cache context for namespacing (e.g., 'pages', 'data')
+		 * @param string $namespace Cache context for namespacing (e.g., 'pages', 'data'); also its directory name
 		 * @param array<string, mixed> $config Configuration
+		 * @throws \InvalidArgumentException When the namespace is not a plain directory name
 		 */
 		public function __construct(string $namespace = 'default', array $config = []) {
+			// The namespace becomes a directory name, so only plain names are accepted
+			if (preg_match('/^[A-Za-z0-9_-]+$/D', $namespace) !== 1) {
+				throw new \InvalidArgumentException("Invalid cache namespace '{$namespace}': use only letters, digits, '_' and '-'.");
+			}
+
 			// Store namespace
 			$this->namespace = $namespace;
 			
@@ -279,20 +285,17 @@
 		}
 		
 		/**
-		 * Get the context directory path. The namespace is hashed the same way a
-		 * cache key is - today it's only ever developer-authored config, but hashing
-		 * it removes the shape of a path-traversal/collision issue regardless of
-		 * what a future caller passes.
+		 * Get the context directory path: the namespace, as a plain directory name
 		 * @return string Context directory path
 		 */
 		private function getContextPath(): string {
-			return $this->cachePath . '/' . $this->hashKey($this->namespace);
+			return $this->cachePath . '/' . $this->namespace;
 		}
 
 		/**
-		 * Hash a cache key (or namespace) for safe file/directory naming
-		 * @param string $key Cache key or namespace
-		 * @return string Hashed value (64 characters)
+		 * Hash a cache key for safe file naming
+		 * @param string $key Cache key
+		 * @return string Hashed key (64 characters)
 		 */
 		private function hashKey(string $key): string {
 			return hash('sha256', $key);
