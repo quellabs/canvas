@@ -96,6 +96,7 @@
 		/**
 		 * JwtAuthenticationAspect constructor
 		 * @param ConfigProviderInterface $configLoader Config loader, used to load config/jwt.php
+		 * @param ContainerInterface $di Builds the secret resolver
 		 * @param string $secret HMAC secret override; falls back to secret in config/jwt.php
 		 * @param string $algorithm Algorithm override; falls back to algorithm in config/jwt.php
 		 * @param bool|null $throwOnFailure Failure mode override; falls back to throw_on_failure in config/jwt.php
@@ -103,18 +104,17 @@
 		 * @param string $issuer Expected issuer override; falls back to issuer in config/jwt.php
 		 * @param string $audience Expected audience override; falls back to audience in config/jwt.php
 		 * @param string $secretResolver JwtSecretResolverInterface class override; falls back to secret_resolver in config/jwt.php
-		 * @param ContainerInterface|null $di Builds the secret resolver; autowired, required only when a resolver is configured
 		 */
 		public function __construct(
 			ConfigProviderInterface $configLoader,
+			ContainerInterface $di,
 			string $secret = '',
 			string $algorithm = '',
 			?bool $throwOnFailure = null,
 			?int $clockSkew = null,
 			string $issuer = '',
 			string $audience = '',
-			string $secretResolver = '',
-			?ContainerInterface $di = null
+			string $secretResolver = ''
 		) {
 			// Load config/jwt.php (and config/jwt.local.php if present).
 			// If neither file exists, $config is an empty config object and all
@@ -285,15 +285,11 @@
 		
 		/**
 		 * Builds the configured secret resolver through the DI container.
-		 * @param ContainerInterface|null $di
+		 * @param ContainerInterface $di
 		 * @param string $class
 		 * @return JwtSecretResolverInterface
 		 */
-		private function createSecretResolver(?ContainerInterface $di, string $class): JwtSecretResolverInterface {
-			if ($di === null) {
-				throw new \InvalidArgumentException("JWT secret resolver class '{$class}' needs a ContainerInterface to be built.");
-			}
-			
+		private function createSecretResolver(ContainerInterface $di, string $class): JwtSecretResolverInterface {
 			if (!class_exists($class)) {
 				throw new \InvalidArgumentException("JWT secret resolver class '{$class}' does not exist.");
 			}
