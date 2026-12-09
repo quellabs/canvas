@@ -3,18 +3,19 @@
 	namespace Quellabs\Canvas\Security;
 
 	/**
-	 * Supplies the HS256 secret for a token's 'kid' header, so JwtAuthenticationAspect
-	 * can verify tokens signed with per-client secrets instead of one shared secret.
+	 * Supplies the HS256 secret JwtAuthenticationAspect verifies a token with,
+	 * given the token header's 'kid'. The default, SharedSecretResolver, returns
+	 * one shared secret; an application can return a secret per key instead.
 	 * Configured as a class-string through the aspect's secretResolver parameter or
 	 * the secret_resolver key in config/jwt.php, and built by the DI container.
 	 */
 	interface JwtSecretResolverInterface {
 
 		/**
-		 * Returns the secret for a key id, or null when the key id is unknown or revoked.
+		 * Returns the secret for a key id, or null to reject the token (unknown or revoked key).
 		 * The secret must be at least 32 bytes long.
-		 * @param string $keyId The token header's 'kid' value
+		 * @param string|null $keyId The token header's 'kid', or null when it has no nonempty string 'kid'
 		 * @return string|null
 		 */
-		public function resolve(string $keyId): ?string;
+		public function resolve(?string $keyId): ?string;
 	}

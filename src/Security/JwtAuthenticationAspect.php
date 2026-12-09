@@ -26,16 +26,15 @@
 	 *
 	 * Configuration is loaded from config/jwt.php (and config/jwt.local.php for
 	 * environment-specific overrides). All constructor parameters except $configLoader
-	 * are optional annotation overrides that take precedence over config file values.
+	 * and $di are optional annotation overrides that take precedence over config file values.
 	 *
-	 * Tokens are verified against one shared secret, or, when a secret resolver is
-	 * configured, against the secret a JwtSecretResolverInterface returns for the
-	 * token header's 'kid'. With a resolver, a token without a known 'kid' is
-	 * rejected and the shared secret is not used.
+	 * Tokens are verified against the secret a JwtSecretResolverInterface returns for
+	 * the token header's 'kid'. The default, SharedSecretResolver, returns the shared
+	 * secret for every token; an application resolver can return a secret per key.
 	 *
 	 * config/jwt.php keys:
-	 *   secret           — required unless secret_resolver is set; set the real value in config/jwt.local.php
-	 *   secret_resolver  — class-string of a JwtSecretResolverInterface; defaults to '' (shared secret)
+	 *   secret           — the shared secret, passed to the resolver; required by SharedSecretResolver, set it in config/jwt.local.php
+	 *   secret_resolver  — class-string of a JwtSecretResolverInterface; defaults to SharedSecretResolver
 	 *   algorithm        — defaults to 'HS256'
 	 *   throw_on_failure — defaults to false
 	 *   clock_skew       — defaults to 30 (seconds, must be >= 0)
@@ -50,14 +49,8 @@
 	 */
 	class JwtAuthenticationAspect implements BeforeAspectInterface, NonStackableAspectInterface {
 		
-		/**
-		 * HMAC secret used to verify the token signature
-		 * @var string
-		 */
-		private string $secret;
-		
-		/** @var JwtSecretResolverInterface|null Supplies per-'kid' secrets; null verifies against $secret. */
-		private ?JwtSecretResolverInterface $secretResolver;
+		/** @var JwtSecretResolverInterface Supplies the secret to verify each token with. */
+		private JwtSecretResolverInterface $secretResolver;
 		
 		/**
 		 * Expected signing algorithm — only HS256 is currently supported
@@ -97,7 +90,7 @@
 		 * JwtAuthenticationAspect constructor
 		 * @param ConfigProviderInterface $configLoader Config loader, used to load config/jwt.php
 		 * @param ContainerInterface $di Builds the secret resolver
-		 * @param string $secret HMAC secret override; falls back to secret in config/jwt.php
+		 * @param string $secret Shared secret override, passed to the resolver; falls back to secret in config/jwt.php
 		 * @param string $algorithm Algorithm override; falls back to algorithm in config/jwt.php
 		 * @param bool|null $throwOnFailure Failure mode override; falls back to throw_on_failure in config/jwt.php
 		 * @param int|null $clockSkew Clock skew override in seconds (>= 0); falls back to clock_skew in config/jwt.php
@@ -118,8 +111,8 @@
 		) {
 			// Load config/jwt.php (and config/jwt.local.php if present).
 			// If neither file exists, $config is an empty config object and all
-			// get() calls return their defaults — the missing secret check below
-			// catches this case and fails with a clear error message.
+			// get() calls return their defaults — SharedSecretResolver then rejects
+			// the missing secret with a clear error message.
 			$config = $configLoader->loadConfigFile('jwt.php');
 			
 			// Fetch data from config file
@@ -129,7 +122,7 @@
 			$resolvedClockSkew = $clockSkew ?? $config->get('clock_skew', 30);
 			$resolvedIssuer = $issuer ?: $config->get('issuer', '');
 			$resolvedAudience = $audience ?: $config->get('audience', '');
-			$resolvedSecretResolver = $secretResolver ?: $config->get('secret_resolver', '');
+			$resolvedSecretResolver = $secretResolver ?: $config->get('secret_resolver', SharedSecretResolver::class);
 			
 			// RS256/ES256 require asymmetric key handling and a different validation path;
 			// reject early rather than silently falling back to an insecure comparison
@@ -139,14 +132,8 @@
 				);
 			}
 			
-			// With a resolver, secrets come per token and the shared secret is not used
-			if (!empty($resolvedSecretResolver)) {
-				$this->secretResolver = $this->createSecretResolver($di, $resolvedSecretResolver);
-				$resolvedSecret = '';
-			} else {
-				$this->secretResolver = null;
-				$this->assertUsableSecret($resolvedSecret);
-			}
+			// Built now, so SharedSecretResolver rejects a missing or weak secret at startup
+			$this->secretResolver = $this->createSecretResolver($di, $resolvedSecretResolver, $resolvedSecret);
 			
 			// Negative clock skew would reverse the intended expiry logic — a negative value
 			// for exp would require the token to have expired before it is accepted, and a
@@ -158,7 +145,6 @@
 				);
 			}
 			
-			$this->secret = $resolvedSecret;
 			$this->algorithm = $resolvedAlgorithm;
 			$this->throwOnFailure = $resolvedThrowOnFailure;
 			$this->clockSkew = $resolvedClockSkew;
@@ -284,17 +270,18 @@
 		}
 		
 		/**
-		 * Builds the configured secret resolver through the DI container.
+		 * Builds the configured secret resolver through the DI container, offering it the shared secret.
 		 * @param ContainerInterface $di
 		 * @param string $class
+		 * @param string $secret Passed as the resolver's 'secret' constructor parameter, when it has one
 		 * @return JwtSecretResolverInterface
 		 */
-		private function createSecretResolver(ContainerInterface $di, string $class): JwtSecretResolverInterface {
+		private function createSecretResolver(ContainerInterface $di, string $class, string $secret): JwtSecretResolverInterface {
 			if (!class_exists($class)) {
 				throw new \InvalidArgumentException("JWT secret resolver class '{$class}' does not exist.");
 			}
 			
-			$resolver = $di->make($class);
+			$resolver = $di->make($class, ['secret' => $secret]);
 			
 			if (!$resolver instanceof JwtSecretResolverInterface) {
 				throw new \InvalidArgumentException(
@@ -306,74 +293,31 @@
 		}
 		
 		/**
-		 * Rejects a secret too weak to verify HS256 tokens with.
-		 * @param string $secret
-		 * @return void
-		 * @throws \RuntimeException When the secret is empty or shorter than 32 bytes.
-		 */
-		private function assertUsableSecret(string $secret): void {
-			// A missing secret means every token would be validated against an empty key,
-			// which is a critical misconfiguration; fail hard rather than silently
-			if ($secret === '') {
-				throw new \RuntimeException(
-					"JWT secret is not configured. Set 'secret' in config/jwt.local.php."
-				);
-			}
-			
-			// HS256 signatures are only as strong as the secret's entropy; a short secret
-			// is brute-forceable offline against any captured token. Require at least 256
-			// bits (32 bytes), matching HS256's own key-size recommendation (RFC 2104/7518).
-			if (strlen($secret) < 32) {
-				throw new \RuntimeException(
-					'JWT secret must be at least 32 bytes long for HS256. Generate one with, e.g., bin2hex(random_bytes(32)).'
-				);
-			}
-		}
-		
-		/**
-		 * Returns the header's 'kid' when it is a nonempty string. Any other 'kid' is
-		 * ignored without a resolver and rejected with one.
+		 * Returns the header's 'kid' when it is a nonempty string, otherwise null.
 		 * @param array<string, mixed> $header Decoded JWT header.
 		 * @return string|null
-		 * @throws JwtAuthenticationException When a resolver is configured and 'kid' is present but not a nonempty string.
 		 */
 		private function keyIdOf(array $header): ?string {
 			$keyId = $header['kid'] ?? null;
 			
-			if (is_string($keyId) && $keyId !== '') {
-				return $keyId;
-			}
-			
-			if ($this->secretResolver !== null && array_key_exists('kid', $header)) {
-				throw new JwtAuthenticationException('Invalid JWT key id');
-			}
-			
-			return null;
+			return is_string($keyId) && $keyId !== '' ? $keyId : null;
 		}
 		
 		/**
-		 * Returns the secret to verify a token with: the shared secret, or the resolver's secret for its key id.
+		 * Returns the secret the resolver supplies for a token's key id.
 		 * @param string|null $keyId The token header's 'kid'
 		 * @return string
-		 * @throws JwtAuthenticationException When a resolver is configured and the key id is missing or unknown.
+		 * @throws JwtAuthenticationException When the resolver rejects the key id.
 		 * @throws \RuntimeException When the resolver returns a secret shorter than 32 bytes.
 		 */
 		private function secretFor(?string $keyId): string {
-			if ($this->secretResolver === null) {
-				return $this->secret;
-			}
-			
-			if ($keyId === null) {
-				throw new JwtAuthenticationException('Missing JWT key id');
-			}
-			
 			$secret = $this->secretResolver->resolve($keyId);
 			
 			if ($secret === null) {
-				throw new JwtAuthenticationException('Unknown JWT key id');
+				throw new JwtAuthenticationException($keyId === null ? 'Missing JWT key id' : 'Unknown JWT key id');
 			}
 			
-			$this->assertUsableSecret($secret);
+			SharedSecretResolver::assertUsableSecret($secret);
 			
 			return $secret;
 		}

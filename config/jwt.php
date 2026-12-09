@@ -1,15 +1,15 @@
 <?php
 
 	return [
-		// HMAC secret used to verify token signatures.
+		// Shared HMAC secret used to verify token signatures.
 		// Leave empty here — set the real value in config/jwt.local.php,
 		// which should not be committed to source control.
 		'secret'           => '',
 
-		// Class-string of a Quellabs\Canvas\Security\JwtSecretResolverInterface.
-		// When set, each token's 'kid' header selects its secret through this
-		// resolver and 'secret' above is not used. Leave empty for one shared secret.
-		'secret_resolver'  => '',
+		// Class-string of the Quellabs\Canvas\Security\JwtSecretResolverInterface
+		// that supplies the secret for each token's 'kid' header. The default
+		// returns 'secret' above for every token; replace it to use a secret per key.
+		'secret_resolver'  => \Quellabs\Canvas\Security\SharedSecretResolver::class,
 
 		// Signing algorithm. Only HS256 is currently supported.
 		'algorithm'        => 'HS256',
