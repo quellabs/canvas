@@ -7,6 +7,7 @@
 	use Quellabs\Canvas\Exceptions\JwtAuthenticationException;
 	use Quellabs\Contracts\AOP\MethodContextInterface;
 	use Quellabs\Contracts\Configuration\ConfigProviderInterface;
+	use Quellabs\Contracts\DependencyInjection\ContainerInterface;
 	use Symfony\Component\HttpFoundation\Response;
 	
 	/**
@@ -16,7 +17,7 @@
 	 *
 	 * - Attribute mode (default): on failure, sets 'jwt_error' on $request->attributes
 	 *   and returns null, allowing the controller to decide how to respond.
-	 *   'jwt_payload' and 'jwt_user_id' are set on success.
+	 *   'jwt_payload', 'jwt_user_id' and 'jwt_key_id' are set on success.
 	 *
 	 * - Exception mode (throwOnFailure=true): throws JwtAuthenticationException,
 	 *   which propagates to the kernel's error handler. Requires a registered
@@ -27,8 +28,14 @@
 	 * environment-specific overrides). All constructor parameters except $configLoader
 	 * are optional annotation overrides that take precedence over config file values.
 	 *
+	 * Tokens are verified against one shared secret, or, when a secret resolver is
+	 * configured, against the secret a JwtSecretResolverInterface returns for the
+	 * token header's 'kid'. With a resolver, a token without a known 'kid' is
+	 * rejected and the shared secret is not used.
+	 *
 	 * config/jwt.php keys:
-	 *   secret           — required, set the real value in config/jwt.local.php
+	 *   secret           — required unless secret_resolver is set; set the real value in config/jwt.local.php
+	 *   secret_resolver  — class-string of a JwtSecretResolverInterface; defaults to '' (shared secret)
 	 *   algorithm        — defaults to 'HS256'
 	 *   throw_on_failure — defaults to false
 	 *   clock_skew       — defaults to 30 (seconds, must be >= 0)
@@ -39,6 +46,7 @@
 	 * - Quellabs\Canvas\Security\JwtAuthenticationAspect::class
 	 * - Quellabs\Canvas\Security\JwtAuthenticationAspect::class, throwOnFailure=true
 	 * - Quellabs\Canvas\Security\JwtAuthenticationAspect::class, secret="service-secret", issuer="service-a"
+	 * - Quellabs\Canvas\Security\JwtAuthenticationAspect::class, secretResolver="App\Security\ApiKeySecrets"
 	 */
 	class JwtAuthenticationAspect implements BeforeAspectInterface, NonStackableAspectInterface {
 		
@@ -47,6 +55,9 @@
 		 * @var string
 		 */
 		private string $secret;
+		
+		/** @var JwtSecretResolverInterface|null Supplies per-'kid' secrets; null verifies against $secret. */
+		private ?JwtSecretResolverInterface $secretResolver;
 		
 		/**
 		 * Expected signing algorithm — only HS256 is currently supported
@@ -91,6 +102,8 @@
 		 * @param int|null $clockSkew Clock skew override in seconds (>= 0); falls back to clock_skew in config/jwt.php
 		 * @param string $issuer Expected issuer override; falls back to issuer in config/jwt.php
 		 * @param string $audience Expected audience override; falls back to audience in config/jwt.php
+		 * @param string $secretResolver JwtSecretResolverInterface class override; falls back to secret_resolver in config/jwt.php
+		 * @param ContainerInterface|null $di Builds the secret resolver; autowired, required only when a resolver is configured
 		 */
 		public function __construct(
 			ConfigProviderInterface $configLoader,
@@ -99,7 +112,9 @@
 			?bool $throwOnFailure = null,
 			?int $clockSkew = null,
 			string $issuer = '',
-			string $audience = ''
+			string $audience = '',
+			string $secretResolver = '',
+			?ContainerInterface $di = null
 		) {
 			// Load config/jwt.php (and config/jwt.local.php if present).
 			// If neither file exists, $config is an empty config object and all
@@ -114,6 +129,7 @@
 			$resolvedClockSkew = $clockSkew ?? $config->get('clock_skew', 30);
 			$resolvedIssuer = $issuer ?: $config->get('issuer', '');
 			$resolvedAudience = $audience ?: $config->get('audience', '');
+			$resolvedSecretResolver = $secretResolver ?: $config->get('secret_resolver', '');
 			
 			// RS256/ES256 require asymmetric key handling and a different validation path;
 			// reject early rather than silently falling back to an insecure comparison
@@ -123,21 +139,13 @@
 				);
 			}
 			
-			// A missing secret means every token would be validated against an empty key,
-			// which is a critical misconfiguration; fail hard at startup rather than silently
-			if (empty($resolvedSecret)) {
-				throw new \RuntimeException(
-					"JWT secret is not configured. Set 'secret' in config/jwt.local.php."
-				);
-			}
-
-			// HS256 signatures are only as strong as the secret's entropy; a short secret
-			// is brute-forceable offline against any captured token. Require at least 256
-			// bits (32 bytes), matching HS256's own key-size recommendation (RFC 2104/7518).
-			if (strlen($resolvedSecret) < 32) {
-				throw new \RuntimeException(
-					'JWT secret must be at least 32 bytes long for HS256. Generate one with, e.g., bin2hex(random_bytes(32)).'
-				);
+			// With a resolver, secrets come per token and the shared secret is not used
+			if (!empty($resolvedSecretResolver)) {
+				$this->secretResolver = $this->createSecretResolver($di, $resolvedSecretResolver);
+				$resolvedSecret = '';
+			} else {
+				$this->secretResolver = null;
+				$this->assertUsableSecret($resolvedSecret);
 			}
 			
 			// Negative clock skew would reverse the intended expiry logic — a negative value
@@ -161,12 +169,12 @@
 		/**
 		 * Validate the Bearer token before the controller method runs.
 		 *
-		 * On success: sets 'jwt_payload' (full claims array), 'jwt_user_id' ('sub' claim),
+		 * On success: sets 'jwt_payload' (full claims array), 'jwt_user_id' ('sub' claim), 'jwt_key_id' ('kid' header),
 		 * 'auth_time' (from 'iat', when present), and 'auth_methods' (from 'amr', defaulting
 		 * to an empty array) on $request->attributes, returns null.
 		 *
 		 * On failure in attribute mode: sets 'jwt_error' (reason string) on $request->attributes,
-		 * clears 'jwt_payload', 'jwt_user_id', 'auth_time' and 'auth_methods', returns null.
+		 * clears 'jwt_payload', 'jwt_user_id', 'jwt_key_id', 'auth_time' and 'auth_methods', returns null.
 		 *
 		 * On failure in exception mode: throws JwtAuthenticationException.
 		 *
@@ -185,7 +193,7 @@
 				// Symfony's HeaderBag::get() returns null when the header is absent;
 				// normalise to an empty string so extractAndValidate() can apply a
 				// single uniform "missing header" check rather than handling null separately
-				$payload = $this->extractAndValidate($request->headers->get('Authorization') ?? '');
+				$validated = $this->extractAndValidate($request->headers->get('Authorization') ?? '');
 			} catch (JwtAuthenticationException $e) {
 				if ($this->throwOnFailure) {
 					throw $e;
@@ -196,15 +204,18 @@
 				$request->attributes->set('jwt_error', $e->getMessage());
 				$request->attributes->remove('jwt_payload');
 				$request->attributes->remove('jwt_user_id');
+				$request->attributes->remove('jwt_key_id');
 				$request->attributes->remove('auth_time');
 				$request->attributes->remove('auth_methods');
 				return null;
 			}
 
-			// Token is valid — publish the claims and the subject identifier so controllers
-			// and downstream aspects can read them without re-parsing the token
+			// Token is valid — publish the claims, the subject identifier and the key id so
+			// controllers and downstream aspects can read them without re-parsing the token
+			$payload = $validated->getPayload();
 			$request->attributes->set('jwt_payload', $payload);
 			$request->attributes->set('jwt_user_id', $payload['sub'] ?? null);
+			$request->attributes->set('jwt_key_id', $validated->getKeyId());
 
 			// 'auth_time' and 'auth_methods' are the auth-mechanism-agnostic contract
 			// consumed by StepUpAuthenticationAspect; iat and amr are both optional per
@@ -221,12 +232,12 @@
 		}
 		
 		/**
-		 * Parse the Authorization header, validate the token, and return its claims.
+		 * Parse the Authorization header, validate the token, and return its claims and key id.
 		 * @param string $authHeader Raw value of the Authorization header.
-		 * @return array<string, mixed> Validated JWT claims.
+		 * @return ValidatedJwt
 		 * @throws JwtAuthenticationException On any validation failure.
 		 */
-		private function extractAndValidate(string $authHeader): array {
+		private function extractAndValidate(string $authHeader): ValidatedJwt {
 			// Require the Bearer scheme; reject Basic auth, API key headers, and empty values
 			if (!str_starts_with($authHeader, 'Bearer ')) {
 				throw new JwtAuthenticationException('Missing or malformed Authorization header');
@@ -256,9 +267,12 @@
 				throw new JwtAuthenticationException('Unsupported or missing JWT algorithm');
 			}
 			
+			// 'kid' is covered by the signature, so it is only trusted once that check passes
+			$keyId = $this->keyIdOf($header);
+			
 			// Validate the signature before decoding the payload to avoid processing
 			// attacker-controlled data before we know the token is authentic
-			$this->validateSignature($headerB64, $payloadB64, $signatureB64);
+			$this->validateSignature($headerB64, $payloadB64, $signatureB64, $this->secretFor($keyId));
 			
 			// Decode the payload segment now that the signature is confirmed
 			$payload = $this->decodeSegment($payloadB64);
@@ -266,7 +280,106 @@
 			// Validate time-based claims and optional issuer/audience claims
 			$this->validateClaims($payload);
 			
-			return $payload;
+			return new ValidatedJwt($payload, $keyId);
+		}
+		
+		/**
+		 * Builds the configured secret resolver through the DI container.
+		 * @param ContainerInterface|null $di
+		 * @param string $class
+		 * @return JwtSecretResolverInterface
+		 */
+		private function createSecretResolver(?ContainerInterface $di, string $class): JwtSecretResolverInterface {
+			if ($di === null) {
+				throw new \InvalidArgumentException("JWT secret resolver class '{$class}' needs a ContainerInterface to be built.");
+			}
+			
+			if (!class_exists($class)) {
+				throw new \InvalidArgumentException("JWT secret resolver class '{$class}' does not exist.");
+			}
+			
+			$resolver = $di->make($class);
+			
+			if (!$resolver instanceof JwtSecretResolverInterface) {
+				throw new \InvalidArgumentException(
+					"JWT secret resolver class '{$class}' must implement " . JwtSecretResolverInterface::class . '.'
+				);
+			}
+			
+			return $resolver;
+		}
+		
+		/**
+		 * Rejects a secret too weak to verify HS256 tokens with.
+		 * @param string $secret
+		 * @return void
+		 * @throws \RuntimeException When the secret is empty or shorter than 32 bytes.
+		 */
+		private function assertUsableSecret(string $secret): void {
+			// A missing secret means every token would be validated against an empty key,
+			// which is a critical misconfiguration; fail hard rather than silently
+			if ($secret === '') {
+				throw new \RuntimeException(
+					"JWT secret is not configured. Set 'secret' in config/jwt.local.php."
+				);
+			}
+			
+			// HS256 signatures are only as strong as the secret's entropy; a short secret
+			// is brute-forceable offline against any captured token. Require at least 256
+			// bits (32 bytes), matching HS256's own key-size recommendation (RFC 2104/7518).
+			if (strlen($secret) < 32) {
+				throw new \RuntimeException(
+					'JWT secret must be at least 32 bytes long for HS256. Generate one with, e.g., bin2hex(random_bytes(32)).'
+				);
+			}
+		}
+		
+		/**
+		 * Returns the header's 'kid' when it is a nonempty string. Any other 'kid' is
+		 * ignored without a resolver and rejected with one.
+		 * @param array<string, mixed> $header Decoded JWT header.
+		 * @return string|null
+		 * @throws JwtAuthenticationException When a resolver is configured and 'kid' is present but not a nonempty string.
+		 */
+		private function keyIdOf(array $header): ?string {
+			$keyId = $header['kid'] ?? null;
+			
+			if (is_string($keyId) && $keyId !== '') {
+				return $keyId;
+			}
+			
+			if ($this->secretResolver !== null && array_key_exists('kid', $header)) {
+				throw new JwtAuthenticationException('Invalid JWT key id');
+			}
+			
+			return null;
+		}
+		
+		/**
+		 * Returns the secret to verify a token with: the shared secret, or the resolver's secret for its key id.
+		 * @param string|null $keyId The token header's 'kid'
+		 * @return string
+		 * @throws JwtAuthenticationException When a resolver is configured and the key id is missing or unknown.
+		 * @throws \RuntimeException When the resolver returns a secret shorter than 32 bytes.
+		 */
+		private function secretFor(?string $keyId): string {
+			if ($this->secretResolver === null) {
+				return $this->secret;
+			}
+			
+			if ($keyId === null) {
+				throw new JwtAuthenticationException('Missing JWT key id');
+			}
+			
+			$secret = $this->secretResolver->resolve($keyId);
+			
+			if ($secret === null) {
+				throw new JwtAuthenticationException('Unknown JWT key id');
+			}
+			
+			$this->assertUsableSecret($secret);
+			
+			return $secret;
 		}
 		
 		/**
@@ -324,12 +437,13 @@
 		 * @param string $headerB64 Base64url-encoded header segment.
 		 * @param string $payloadB64 Base64url-encoded payload segment.
 		 * @param string $signatureB64 Base64url-encoded signature segment.
+		 * @param string $secret Secret the token must be signed with.
 		 * @throws JwtAuthenticationException When the signature does not match.
 		 */
-		private function validateSignature(string $headerB64, string $payloadB64, string $signatureB64): void {
+		private function validateSignature(string $headerB64, string $payloadB64, string $signatureB64, string $secret): void {
 			// Recompute the expected signature over the original header.payload input,
 			// exactly as the issuer would have done when creating the token
-			$expected = hash_hmac('sha256', $headerB64 . '.' . $payloadB64, $this->secret, true);
+			$expected = hash_hmac('sha256', $headerB64 . '.' . $payloadB64, $secret, true);
 			
 			// Decode the signature the token actually carries using the shared base64url decoder
 			$provided = $this->base64UrlDecode($signatureB64);

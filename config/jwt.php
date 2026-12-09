@@ -6,6 +6,11 @@
 		// which should not be committed to source control.
 		'secret'           => '',
 
+		// Class-string of a Quellabs\Canvas\Security\JwtSecretResolverInterface.
+		// When set, each token's 'kid' header selects its secret through this
+		// resolver and 'secret' above is not used. Leave empty for one shared secret.
+		'secret_resolver'  => '',
+
 		// Signing algorithm. Only HS256 is currently supported.
 		'algorithm'        => 'HS256',
 
