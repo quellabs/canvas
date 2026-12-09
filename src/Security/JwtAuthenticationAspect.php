@@ -29,12 +29,12 @@
 	 * and $di are optional annotation overrides that take precedence over config file values.
 	 *
 	 * Tokens are verified against the secret a JwtSecretResolverInterface returns for
-	 * the token header's 'kid'. The default, SharedSecretResolver, returns the shared
+	 * the token header's 'kid'. DefaultSecretResolver, the default, returns the shared
 	 * secret for every token; an application resolver can return a secret per key.
 	 *
 	 * config/jwt.php keys:
-	 *   secret           — the shared secret, passed to the resolver; required by SharedSecretResolver, set it in config/jwt.local.php
-	 *   secret_resolver  — class-string of a JwtSecretResolverInterface; defaults to SharedSecretResolver
+	 *   secret           — the shared secret, passed to the resolver; required by DefaultSecretResolver, set it in config/jwt.local.php
+	 *   secret_resolver  — class-string of a JwtSecretResolverInterface; defaults to DefaultSecretResolver
 	 *   algorithm        — defaults to 'HS256'
 	 *   throw_on_failure — defaults to false
 	 *   clock_skew       — defaults to 30 (seconds, must be >= 0)
@@ -111,7 +111,7 @@
 		) {
 			// Load config/jwt.php (and config/jwt.local.php if present).
 			// If neither file exists, $config is an empty config object and all
-			// get() calls return their defaults — SharedSecretResolver then rejects
+			// get() calls return their defaults — DefaultSecretResolver then rejects
 			// the missing secret with a clear error message.
 			$config = $configLoader->loadConfigFile('jwt.php');
 			
@@ -122,7 +122,7 @@
 			$resolvedClockSkew = $clockSkew ?? $config->get('clock_skew', 30);
 			$resolvedIssuer = $issuer ?: $config->get('issuer', '');
 			$resolvedAudience = $audience ?: $config->get('audience', '');
-			$resolvedSecretResolver = $secretResolver ?: $config->get('secret_resolver', SharedSecretResolver::class);
+			$resolvedSecretResolver = $secretResolver ?: $config->get('secret_resolver', DefaultSecretResolver::class);
 			
 			// RS256/ES256 require asymmetric key handling and a different validation path;
 			// reject early rather than silently falling back to an insecure comparison
@@ -132,7 +132,7 @@
 				);
 			}
 			
-			// Built now, so SharedSecretResolver rejects a missing or weak secret at startup
+			// Built now, so DefaultSecretResolver rejects a missing or weak secret at startup
 			$this->secretResolver = $this->createSecretResolver($di, $resolvedSecretResolver, $resolvedSecret);
 			
 			// Negative clock skew would reverse the intended expiry logic — a negative value
@@ -317,7 +317,7 @@
 				throw new JwtAuthenticationException($keyId === null ? 'Missing JWT key id' : 'Unknown JWT key id');
 			}
 			
-			SharedSecretResolver::assertUsableSecret($secret);
+			DefaultSecretResolver::assertUsableSecret($secret);
 			
 			return $secret;
 		}

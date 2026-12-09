@@ -9,7 +9,7 @@
 		// Class-string of the Quellabs\Canvas\Security\JwtSecretResolverInterface
 		// that supplies the secret for each token's 'kid' header. The default
 		// returns 'secret' above for every token; replace it to use a secret per key.
-		'secret_resolver'  => \Quellabs\Canvas\Security\SharedSecretResolver::class,
+		'secret_resolver'  => \Quellabs\Canvas\Security\DefaultSecretResolver::class,
 
 		// Signing algorithm. Only HS256 is currently supported.
 		'algorithm'        => 'HS256',

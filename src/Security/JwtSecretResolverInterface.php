@@ -4,7 +4,7 @@
 
 	/**
 	 * Supplies the HS256 secret JwtAuthenticationAspect verifies a token with,
-	 * given the token header's 'kid'. The default, SharedSecretResolver, returns
+	 * given the token header's 'kid'. DefaultSecretResolver, the default, returns
 	 * one shared secret; an application can return a secret per key instead.
 	 * Configured as a class-string through the aspect's secretResolver parameter or
 	 * the secret_resolver key in config/jwt.php, and built by the DI container.

@@ -7,7 +7,7 @@
 	 * whatever its 'kid'. JwtAuthenticationAspect passes it the secret from its
 	 * secret annotation argument or config/jwt.php.
 	 */
-	class SharedSecretResolver implements JwtSecretResolverInterface {
+	class DefaultSecretResolver implements JwtSecretResolverInterface {
 
 		/** @var int Minimum secret length in bytes, HS256's own key-size recommendation (RFC 2104/7518). */
 		public const int MIN_SECRET_BYTES = 32;
@@ -16,7 +16,7 @@
 		private string $secret;
 
 		/**
-		 * SharedSecretResolver constructor
+		 * DefaultSecretResolver constructor
 		 * @param string $secret The shared secret
 		 * @throws \RuntimeException When the secret is empty or shorter than MIN_SECRET_BYTES.
 		 */
