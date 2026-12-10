@@ -5,21 +5,12 @@
 	use Psr\Log\LoggerInterface;
 	
 	/**
-	 * This factory determines which timeout strategy implementation to use
-	 * based on the availability of system functions. It prioritizes the
-	 * PCNTL-based strategy when available, falling back to a process-based
-	 * strategy otherwise.
+	 * Chooses the runner for a task, based on its timeout.
 	 */
 	class TaskRunnerFactory {
 		
 		/**
-		 * Creates and returns an appropriate timeout strategy instance.
-		 *
-		 * The factory uses a priority-based selection:
-		 * 1. NoTimeoutStrategy - when timeout is 0 (no timeout needed)
-		 * 2. PcntlTimeoutStrategy - when PCNTL functions are available (preferred)
-		 * 3. ProcessTimeoutStrategy - fallback for systems without PCNTL support
-		 *
+		 * Creates the runner for the given timeout.
 		 * @param int $timeout The timeout value in seconds (0 means no timeout)
 		 * @param LoggerInterface $logger Logger instance for the timeout strategy
 		 * @return TaskRunnerInterface The created timeout strategy instance
@@ -30,14 +21,9 @@
 				return new StrategyNoTimeout($logger);
 			}
 			
-			// Prefer PCNTL-based strategy if system supports process control functions
-			// PCNTL provides more efficient signal-based timeout handling
-			if (function_exists('pcntl_fork') && function_exists('pcntl_alarm')) {
-				return new StrategyPcntl($timeout, $logger);
-			}
-			
-			// Use process-based timeout as fallback for systems without PCNTL support
-			// This strategy likely uses external process monitoring or polling
+			// Only a separate process can always be stopped: a signal handler's
+			// exception can be caught by the task, and can't interrupt a
+			// blocked database call.
 			return new StrategyTimeout($timeout, $logger);
 		}
 	}

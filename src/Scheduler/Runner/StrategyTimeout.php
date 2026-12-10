@@ -19,6 +19,12 @@
 	class StrategyTimeout implements TaskRunnerInterface {
 		
 		/**
+		 * Signal numbers, as the SIG* constants only exist with pcntl loaded.
+		 */
+		private const int SIGNAL_TERMINATE = 15;
+		private const int SIGNAL_KILL = 9;
+		
+		/**
 		 * @var int Maximum execution time in seconds
 		 */
 		private int $timeout;
@@ -49,18 +55,16 @@
 		 * @throws TaskException If the job fails to execute or start
 		 */
 		public function run(JobInterface $job): void {
-			// Create a temporary PHP script containing the job
 			$tempScript = $this->createJobScript($job);
+			$outputFile = tempnam(sys_get_temp_dir(), 'job_out_');
+			$errorFile = tempnam(sys_get_temp_dir(), 'job_err_');
 			
 			try {
-				// Start the job process and get process handles
-				$processData = $this->startJobProcess($tempScript, get_class($job));
-				
-				// Monitor the process until completion or timeout
-				$this->monitorProcess($processData, get_class($job));
+				$this->runScript($tempScript, get_class($job), $outputFile, $errorFile);
 			} finally {
-				// Clean up the temporary script file
 				@unlink($tempScript);
+				@unlink($outputFile);
+				@unlink($errorFile);
 			}
 		}
 		
@@ -112,141 +116,100 @@ PHP;
 		}
 		
 		/**
-		 * Starts a new process to execute the job script.
-		 * Creates a subprocess with proper input/output pipes for communication and monitoring.
-		 * @param string $script Path to the script to execute
-		 * @param string $jobClass Class name of the job for error reporting
-		 * @return array{process: resource, pipes: array<int, resource>} Array containing the process resource and pipe handles
-		 * @throws TaskException If the process fails to start
+		 * Runs the script in a subprocess until it completes or times out.
+		 * Output goes through files because reading a pipe can block, and on
+		 * Windows always does, which would defeat the timeout.
+		 * @param string $script Path to the script file to execute
+		 * @param string $jobClass Job class name for error reporting
+		 * @param string $outputFile File that receives the job's stdout
+		 * @param string $errorFile File that receives the job's stderr
+		 * @return void
+		 * @throws TaskTimeoutException If the job exceeds the timeout
+		 * @throws TaskException If the job fails to start or execute
 		 */
-		private function startJobProcess(string $script, string $jobClass): array {
-			// Build the command to execute the script
-			$command = escapeshellcmd(PHP_BINARY) . ' ' . escapeshellarg($script);
+		private function runScript(string $script, string $jobClass, string $outputFile, string $errorFile): void {
+			// An array command starts PHP without a shell in between, so
+			// terminating the process terminates the job itself.
+			$process = proc_open([PHP_BINARY, $script], [
+				0 => ['file', PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null', 'r'],
+				1 => ['file', $outputFile, 'a'],
+				2 => ['file', $errorFile, 'a'],
+			], $pipes);
 			
-			// Define pipe descriptors for stdin, stdout, and stderr
-			$descriptors = [
-				0 => ['pipe', 'r'], // stdin
-				1 => ['pipe', 'w'], // stdout
-				2 => ['pipe', 'w']  // stderr
-			];
-			
-			// Start the process
-			$process = proc_open($command, $descriptors, $pipes);
-			
-			// Check if process creation was successful
 			if (!is_resource($process)) {
 				throw new TaskException("Failed to start subprocess for job {$jobClass}");
 			}
 			
-			// Close stdin pipe as we don't need to write to the process
-			fclose($pipes[0]);
-			
-			// Set stdout and stderr to non-blocking mode for monitoring
-			stream_set_blocking($pipes[1], false);
-			stream_set_blocking($pipes[2], false);
-			
-			return [
-				'process' => $process,
-				'pipes'   => $pipes
-			];
-		}
-		
-		/**
-		 * Monitors the running process and handles timeout enforcement.
-		 * Continuously checks the process status and reads output streams
-		 * while enforcing the timeout constraint.
-		 * @param array{process: resource, pipes: array<int, resource>} $processData Array containing process resource and pipes
-		 * @param string $jobClass Class name of the job for logging and error reporting
-		 * @throws TaskTimeoutException|TaskException If the process exceeds the timeout
-		 */
-		private function monitorProcess(array $processData, string $jobClass): void {
-			// Fetch process and pipe data
-			$process = $processData["process"];
-			$pipes = $processData["pipes"];
-			
-			// Track execution time
-			$startTime = time();
-			$output = '';
-			$errorOutput = '';
-			
-			// Monitor loop
-			while (true) {
-				// Check if the process is still running
-				$status = proc_get_status($process);
-				
-				if ($status['running'] === false) {
-					break; // The process has finished
-				}
-				
-				// Check for timeout
-				if (time() - $startTime >= $this->timeout) {
-					$this->terminateProcess($process, $jobClass);
-					throw new TaskTimeoutException("Job {$jobClass} timed out after {$this->timeout} seconds");
-				}
-				
-				// Read available output from stdout and stderr
-				$output .= stream_get_contents($pipes[1]);
-				$errorOutput .= stream_get_contents($pipes[2]);
-				
-				// Sleep briefly to prevent excessive CPU usage
-				usleep(100000); // 100ms
+			try {
+				$exitCode = $this->waitForExit($process, $jobClass);
+			} finally {
+				proc_close($process);
+				$this->forwardOutput($outputFile, $errorFile);
 			}
 			
-			// Handle process completion
-			$this->handleProcessCompletion($process, $pipes, $jobClass, $output, $errorOutput);
-		}
-		
-		/**
-		 * Terminates a running process, first attempting graceful termination.
-		 * Sends SIGTERM first, then SIGKILL if the process doesn't terminate
-		 * within a reasonable time.
-		 * @param resource $process The process resource to terminate
-		 * @param string $jobClass Class name of the job for logging
-		 */
-		private function terminateProcess($process, string $jobClass): void {
-			// Attempt graceful termination first
-			proc_terminate($process, SIGTERM);
-			sleep(1); // Give process time to clean up
+			$output = (string)file_get_contents($outputFile);
 			
-			// Check if the process is still running
-			$status = proc_get_status($process);
-			
-			// Force kill if still running
-			if ($status['running']) {
-				proc_terminate($process, SIGKILL);
-			}
-		}
-		
-		/**
-		 * Handles the completion of a process execution.
-		 * @param resource $process The completed process resource
-		 * @param array<int, resource> $pipes Array of pipe handles
-		 * @param string $jobClass Class name of the job for logging
-		 * @param string $output Stdout output collected during execution
-		 * @param string $errorOutput Stderr output collected during execution
-		 * @throws TaskException If the process exited with a non-zero code
-		 */
-		private function handleProcessCompletion($process, array $pipes, string $jobClass, string $output, string $errorOutput): void {
-			// Read any remaining output from the pipes
-			$output .= stream_get_contents($pipes[1]);
-			$errorOutput .= stream_get_contents($pipes[2]);
-			
-			// Close the pipes
-			fclose($pipes[1]);
-			fclose($pipes[2]);
-			
-			// Get the exit code and close the process
-			$exitCode = proc_close($process);
-			
-			// Log any output for debugging
-			if (!empty($output)) {
+			if ($output !== '') {
 				$this->logger->debug("Job {$jobClass} output: {$output}");
 			}
 			
-			// Check for failure exit code
 			if ($exitCode !== 0) {
-				$errorMessage = !empty($errorOutput) ? $errorOutput : "Job exited with code {$exitCode}";
+				$errorOutput = (string)file_get_contents($errorFile);
+				$errorMessage = $errorOutput !== '' ? $errorOutput : "Job exited with code {$exitCode}";
 				throw new TaskException("Job {$jobClass} failed: {$errorMessage}");
 			}
+		}
+		
+		/**
+		 * Waits for the process to finish, terminating it when the timeout passes.
+		 * @param resource $process Process handle from proc_open
+		 * @param string $jobClass Job class name for error reporting
+		 * @return int The process's exit code
+		 * @throws TaskTimeoutException If the job exceeds the timeout
+		 */
+		private function waitForExit($process, string $jobClass): int {
+			$deadline = microtime(true) + $this->timeout;
+			$status = proc_get_status($process);
+			
+			while ($status['running']) {
+				if (microtime(true) >= $deadline) {
+					$this->terminateProcess($process);
+					throw new TaskTimeoutException("Job {$jobClass} timed out after {$this->timeout} seconds");
+				}
+				
+				usleep(100000); // 100ms
+				$status = proc_get_status($process);
+			}
+			
+			return $status['exitcode'];
+		}
+		
+		/**
+		 * Terminates a running process, forcibly if it has not stopped after a second.
+		 * @param resource $process Process handle from proc_open
+		 * @return void
+		 */
+		private function terminateProcess($process): void {
+			proc_terminate($process, self::SIGNAL_TERMINATE);
+			sleep(1);
+			
+			if (proc_get_status($process)['running']) {
+				proc_terminate($process, self::SIGNAL_KILL);
+			}
+		}
+		
+		/**
+		 * Copies the job's output to this process's own, as if it ran here.
+		 * @param string $outputFile File holding the job's stdout
+		 * @param string $errorFile File holding the job's stderr
+		 * @return void
+		 */
+		private function forwardOutput(string $outputFile, string $errorFile): void {
+			if (PHP_SAPI !== 'cli') {
+				return;
+			}
+			
+			copy($outputFile, 'php://stdout');
+			copy($errorFile, 'php://stderr');
 		}
 	}
