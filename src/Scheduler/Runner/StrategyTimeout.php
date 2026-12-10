@@ -204,7 +204,7 @@ PHP;
 		 * @param string $errorFile File holding the job's stderr
 		 * @return void
 		 */
-		private function forwardOutput(string $outputFile, string $errorFile): void {
+		protected function forwardOutput(string $outputFile, string $errorFile): void {
 			if (PHP_SAPI !== 'cli') {
 				return;
 			}
